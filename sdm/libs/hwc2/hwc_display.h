@@ -70,6 +70,14 @@ struct TransientRefreshRateInfo {
   int64_t vsync_applied_time;
 };
 
+// Kind of HDR content on a display, for panels that calibrate an HDR mode per kind of content.
+enum HdrContentType {
+  kHdrContentDefault,        // PQ mastered up to 1000 nits, or without static metadata
+  kHdrContentHighLuminance,  // PQ mastered above 1000 nits, and HLG
+  kHdrContentDynamic,        // PQ with HDR10+ dynamic metadata
+  kHdrContentTypeMax,
+};
+
 class HWCColorMode {
  public:
   explicit HWCColorMode(DisplayInterface *display_intf);
@@ -87,7 +95,8 @@ class HWCColorMode {
   HWC2::Error SetColorTransform(const float *matrix, android_color_transform_t hint);
   HWC2::Error RestoreColorTransform();
   ColorMode GetCurrentColorMode() { return current_color_mode_; }
-  HWC2::Error ApplyCurrentColorModeWithRenderIntent(bool hdr_present);
+  HWC2::Error ApplyCurrentColorModeWithRenderIntent(
+      bool hdr_present, HdrContentType hdr_content = kHdrContentDefault);
   HWC2::Error CacheColorModeWithRenderIntent(ColorMode mode, RenderIntent intent);
   RenderIntent GetCurrentRenderIntent() { return current_render_intent_; }
 
@@ -118,6 +127,9 @@ class HWCColorMode {
                                                        0.0, 0.0, 1.0, 0.0, \
                                                        0.0, 0.0, 0.0, 1.0 };
   std::map<ColorMode, DynamicRangeMap> preferred_mode_ = {};
+  // HDR mode per kind of content; the default one is the Display P3 HDR mode. Empty: not present.
+  std::string hdr_content_mode_[kHdrContentTypeMax] = {};
+  HdrContentType curr_hdr_content_ = kHdrContentDefault;
 };
 
 class HWCDisplay : public DisplayEventHandler {
@@ -460,6 +472,7 @@ class HWCDisplay : public DisplayEventHandler {
   HWCToneMapper *tone_mapper_ = nullptr;
   uint32_t num_configs_ = 0;
   int disable_hdr_handling_ = 0;  // disables HDR handling.
+  HdrContentType hdr_content_ = kHdrContentDefault;  // HDR content of the current layer stack
   bool pending_commit_ = false;
   bool is_cmd_mode_ = false;
   bool partial_update_enabled_ = false;

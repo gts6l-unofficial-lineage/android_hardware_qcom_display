@@ -166,19 +166,24 @@ HWC2::Error HWCColorMode::CacheColorModeWithRenderIntent(ColorMode mode, RenderI
   return HWC2::Error::None;
 }
 
-HWC2::Error HWCColorMode::ApplyCurrentColorModeWithRenderIntent(bool hdr_present) {
+HWC2::Error HWCColorMode::ApplyCurrentColorModeWithRenderIntent(bool hdr_present,
+                                                                HdrContentType hdr_content) {
   // If panel does not support color modes, do not set color mode.
   if (color_mode_map_.size() <= 1) {
     return HWC2::Error::None;
   }
+  if (!hdr_present) {
+    hdr_content = kHdrContentDefault;
+  }
   if (!apply_mode_) {
-    if ((hdr_present && curr_dynamic_range_ == kHdrType) ||
+    if ((hdr_present && curr_dynamic_range_ == kHdrType && hdr_content == curr_hdr_content_) ||
       (!hdr_present && curr_dynamic_range_ == kSdrType))
       return HWC2::Error::None;
   }
 
   apply_mode_ = false;
   curr_dynamic_range_ = (hdr_present)? kHdrType : kSdrType;
+  curr_hdr_content_ = hdr_content;
 
   // select mode according to the blend space and dynamic range
   std::string mode_string = preferred_mode_[current_color_mode_][curr_dynamic_range_];
@@ -194,14 +199,21 @@ HWC2::Error HWCColorMode::ApplyCurrentColorModeWithRenderIntent(bool hdr_present
       // fall back to display_p3 SDR mode if there is no HDR mode
       mode_string = color_mode_map_[current_color_mode_][current_render_intent_][kSdrType];
     }
+    // Use the panel's mode for this kind of HDR content in place of the default HDR mode
+    if (hdr_present && !mode_string.empty() &&
+        mode_string == hdr_content_mode_[kHdrContentDefault] &&
+        !hdr_content_mode_[hdr_content].empty()) {
+      mode_string = hdr_content_mode_[hdr_content];
+    }
   }
 
   auto error = SetPreferredColorModeInternal(mode_string, false, NULL, NULL);
   if (error == HWC2::Error::None) {
     // The mode does not have the PCC configured, restore the transform
     RestoreColorTransform();
-    DLOGV_IF(kTagClient, "Successfully applied mode = %d intent = %d range = %d name = %s",
-             current_color_mode_, current_render_intent_, curr_dynamic_range_, mode_string.c_str());
+    DLOGV_IF(kTagClient, "Successfully applied mode = %d intent = %d range = %d hdr content = %d "
+             "name = %s", current_color_mode_, current_render_intent_, curr_dynamic_range_,
+             curr_hdr_content_, mode_string.c_str());
   }
 
   return error;
@@ -384,11 +396,19 @@ void HWCColorMode::PopulateColorModes() {
         if (display_intf_->IsSupportSsppTonemap()) {
           color_mode_map_[ColorMode::DISPLAY_P3][RenderIntent::COLORIMETRIC]
                          [kHdrType] = mode_string;
+          hdr_content_mode_[kHdrContentDefault] = mode_string;
         } else {
           color_mode_map_[ColorMode::BT2100_PQ][RenderIntent::TONE_MAP_COLORIMETRIC]
                          [kHdrType] = mode_string;
           color_mode_map_[ColorMode::BT2100_HLG][RenderIntent::TONE_MAP_COLORIMETRIC]
                          [kHdrType] = mode_string;
+        }
+      } else if (color_gamut == kDcip3 && dynamic_range == kHdr) {
+        // Samsung panels calibrate extra HDR modes, which their composer picks by name
+        if (mode_string == "OEM_HDR") {
+          hdr_content_mode_[kHdrContentHighLuminance] = mode_string;
+        } else if (mode_string == "OEM_HDR10P") {
+          hdr_content_mode_[kHdrContentDynamic] = mode_string;
         }
       } else if (color_gamut == kBt2020) {
         if (transfer == kSt2084) {
@@ -429,8 +449,15 @@ void HWCColorMode::Dump(std::ostringstream* os) {
   *os << "current render_intent: " << static_cast<uint32_t>(current_render_intent_) << std::endl;
   if (curr_dynamic_range_ == kHdrType) {
     *os << "current dynamic_range: HDR" << std::endl;
+    *os << "current hdr content: " << static_cast<int32_t>(curr_hdr_content_) << std::endl;
   } else {
     *os << "current dynamic_range: SDR" << std::endl;
+  }
+  if (!hdr_content_mode_[kHdrContentHighLuminance].empty() ||
+      !hdr_content_mode_[kHdrContentDynamic].empty()) {
+    *os << "hdr content modes: default " << hdr_content_mode_[kHdrContentDefault]
+        << ", high luminance " << hdr_content_mode_[kHdrContentHighLuminance]
+        << ", dynamic " << hdr_content_mode_[kHdrContentDynamic] << std::endl;
   }
   *os << "current transform: ";
   for (uint32_t i = 0; i < kColorTransformMatrixCount; i++) {
@@ -653,10 +680,48 @@ HWC2::Error HWCDisplay::DestroyLayer(hwc2_layer_t layer_id) {
 }
 
 
+// Sorts an HDR layer like Samsung's SurfaceFlinger does when it picks the render intent for
+// the panel's HDR modes: HDR10+ first, then PQ by mastering luminance (above 1000 nits or not).
+// HLG counts as high luminance. PQ wins over HLG when both are present.
+static void UpdateHdrContent(const ColorMetaData &color_metadata, bool *pq_present,
+                             HdrContentType *hdr_content) {
+  if (color_metadata.transfer == Transfer_HLG) {
+    if (!*pq_present && *hdr_content == kHdrContentDefault) {
+      *hdr_content = kHdrContentHighLuminance;
+    }
+    return;
+  }
+
+  HdrContentType type = kHdrContentDefault;
+  if (color_metadata.dynamicMetaDataValid) {
+    type = kHdrContentDynamic;
+  } else if (color_metadata.masteringDisplayInfo.colorVolumeSEIEnabled) {
+    // In cd/m2 from the composer API and gralloc 4; a video decoder may store the SEI value,
+    // which is in units of 0.0001 cd/m2.
+    uint32_t max_luminance = color_metadata.masteringDisplayInfo.maxDisplayLuminance;
+    if (max_luminance > 10000) {
+      max_luminance /= 10000;
+    }
+    if (max_luminance > 1000) {
+      type = kHdrContentHighLuminance;
+    }
+  }
+
+  if (!*pq_present) {
+    *pq_present = true;
+    *hdr_content = type;
+  } else if (type == kHdrContentDynamic ||
+             (type == kHdrContentHighLuminance && *hdr_content == kHdrContentDefault)) {
+    *hdr_content = type;
+  }
+}
+
 void HWCDisplay::BuildLayerStack() {
   layer_stack_ = LayerStack();
   display_rect_ = LayerRect();
   metadata_refresh_rate_ = 0;
+  hdr_content_ = kHdrContentDefault;
+  bool hdr_pq_present = false;
   bool has_valid_client_layer = false;
   layer_stack_.flags.animating = animating_;
   layer_stack_.flags.fast_path = fast_path_enabled_ && fast_path_composition_;
@@ -739,6 +804,7 @@ void HWCDisplay::BuildLayerStack() {
       // Dont honor HDR when its handling is disabled
       layer->input_buffer.flags.hdr = true;
       layer_stack_.flags.hdr_present = true;
+      UpdateHdrContent(layer->input_buffer.color_metadata, &hdr_pq_present, &hdr_content_);
     }
 
     if (hwc_layer->IsNonIntegralSourceCrop() && !is_secure && !hdr_layer &&
