@@ -20,6 +20,8 @@
 #include <cutils/properties.h>
 #include <errno.h>
 #include <math.h>
+#include <sched.h>
+#include <stdio.h>
 #include <sync/sync.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -49,6 +51,84 @@ namespace sdm {
 
 uint32_t HWCDisplay::throttling_refresh_rate_ = 60;
 constexpr uint32_t kVsyncTimeDriftNs = 1000000;
+
+// The CPUs of the fastest clusters: every CPU with more than the lowest capacity. Empty on
+// systems with a single kind of CPU or without capacity information.
+static const cpu_set_t &BigCpus() {
+  static const cpu_set_t big_cpus = [] {
+    std::vector<std::pair<int, unsigned long>> capacities;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+      std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity";
+      FILE *file = fopen(path.c_str(), "re");
+      if (!file) {
+        break;
+      }
+      unsigned long capacity = 0;
+      if (fscanf(file, "%lu", &capacity) == 1) {
+        capacities.emplace_back(cpu, capacity);
+      }
+      fclose(file);
+    }
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    if (capacities.empty()) {
+      return cpus;
+    }
+    unsigned long min_capacity = capacities[0].second;
+    for (const auto &entry : capacities) {
+      min_capacity = std::min(min_capacity, entry.second);
+    }
+    for (const auto &entry : capacities) {
+      if (entry.second > min_capacity) {
+        CPU_SET(entry.first, &cpus);
+      }
+    }
+    return cpus;
+  }();
+  return big_cpus;
+}
+
+// Runs the calling thread on the big CPUs until it goes out of scope. The composer runs
+// at SurfaceFlinger's real-time priority, and the scheduler places real-time tasks on the
+// smallest CPU they fit on, so without this the HDR10+ tone mapping LUTs that the vendor
+// library computes on the CPU take about 8 ms on a little core instead of 2 ms.
+class ScopedBigCpuAffinity {
+ public:
+  explicit ScopedBigCpuAffinity(bool enable) {
+    if (!enable || sched_getaffinity(0, sizeof(saved_), &saved_) != 0) {
+      return;
+    }
+    cpu_set_t target;
+    CPU_AND(&target, &saved_, &BigCpus());
+    if (CPU_COUNT(&target) == 0 || CPU_EQUAL(&target, &saved_)) {
+      return;
+    }
+    active_ = (sched_setaffinity(0, sizeof(target), &target) == 0);
+  }
+  ~ScopedBigCpuAffinity() {
+    if (active_) {
+      sched_setaffinity(0, sizeof(saved_), &saved_);
+    }
+  }
+  ScopedBigCpuAffinity(const ScopedBigCpuAffinity &) = delete;
+  ScopedBigCpuAffinity &operator=(const ScopedBigCpuAffinity &) = delete;
+
+ private:
+  cpu_set_t saved_;
+  bool active_ = false;
+};
+
+// A layer whose HDR10+ dynamic metadata changed in this frame: the vendor library then
+// generates new tone mapping LUTs for it.
+static bool HasDynamicMetadataUpdate(const LayerStack &layer_stack) {
+  for (Layer *layer : layer_stack.layers) {
+    if (layer->input_buffer.color_metadata.dynamicMetaDataValid &&
+        layer->update_mask.test(kMetadataUpdate)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 bool NeedsToneMap(const LayerStack &layer_stack) {
   for (Layer *layer : layer_stack.layers) {
@@ -1405,7 +1485,14 @@ HWC2::Error HWCDisplay::PrepareLayerStack(uint32_t *out_num_types, uint32_t *out
 
   UpdateRefreshRate();
   UpdateActiveConfig();
-  DisplayError error = display_intf_->Prepare(&layer_stack_);
+  // The LUTs are generated while the frame is prepared or committed; keep both on the big
+  // CPUs for a frame with new HDR10+ metadata.
+  hdr_dynamic_metadata_update_ = HasDynamicMetadataUpdate(layer_stack_);
+  DisplayError error;
+  {
+    ScopedBigCpuAffinity big_cpus(hdr_dynamic_metadata_update_);
+    error = display_intf_->Prepare(&layer_stack_);
+  }
   if (error != kErrorNone) {
     if (error == kErrorShutDown) {
       shutdown_pending_ = true;
@@ -1648,7 +1735,11 @@ HWC2::Error HWCDisplay::CommitLayerStack(void) {
       tone_mapper_->Terminate();
     }
   }
-  error = display_intf_->Commit(&layer_stack_);
+  {
+    ScopedBigCpuAffinity big_cpus(hdr_dynamic_metadata_update_);
+    error = display_intf_->Commit(&layer_stack_);
+  }
+  hdr_dynamic_metadata_update_ = false;
 
   if (error == kErrorNone) {
     // A commit is successfully submitted, start flushing on failure now onwards.
