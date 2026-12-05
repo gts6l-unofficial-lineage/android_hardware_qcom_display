@@ -223,6 +223,20 @@ HWC2::Error HWCDisplayBuiltIn::Validate(uint32_t *out_num_types, uint32_t *out_n
   // Checks and replaces layer stack for solid fill
   SolidFillPrepare();
 
+#ifdef FOD_ZPOS
+  // The color transform (night light, extra dim, color correction) is applied by the DSPP to the
+  // whole display, so it would also tint the light the optical fingerprint sensor reads. Suspend
+  // it while the pressed FOD layer is shown; the change lands in the same commit as the layer.
+  bool fod_pressed = false;
+  for (auto hwc_layer : layer_set_) {
+    if (hwc_layer->IsFodPressed()) {
+      fod_pressed = true;
+      break;
+    }
+  }
+  color_mode_->SuspendColorTransform(fod_pressed);
+#endif
+
   // Apply current Color Mode and Render Intent.
   if (color_mode_->ApplyCurrentColorModeWithRenderIntent(
       static_cast<bool>(layer_stack_.flags.hdr_present), hdr_content_) != HWC2::Error::None) {

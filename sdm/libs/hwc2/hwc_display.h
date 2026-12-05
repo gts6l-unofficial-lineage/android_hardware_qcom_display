@@ -94,6 +94,9 @@ class HWCColorMode {
   HWC2::Error SetColorModeFromClientApi(std::string mode_string);
   HWC2::Error SetColorTransform(const float *matrix, android_color_transform_t hint);
   HWC2::Error RestoreColorTransform();
+  // While suspended the display gets the identity matrix; the client's matrix is kept and applied
+  // again when the suspension ends.
+  HWC2::Error SuspendColorTransform(bool suspend);
   ColorMode GetCurrentColorMode() { return current_color_mode_; }
   HWC2::Error ApplyCurrentColorModeWithRenderIntent(
       bool hdr_present, HdrContentType hdr_content = kHdrContentDefault);
@@ -112,6 +115,7 @@ class HWCColorMode {
   HWC2::Error ValidateColorModeWithRenderIntent(ColorMode mode, RenderIntent intent);
   HWC2::Error SetPreferredColorModeInternal(const std::string &mode_string, bool from_client,
     ColorMode *color_mode, DynamicRangeType *dynamic_range);
+  DisplayError ApplyColorTransform(const double *matrix);
 
   DisplayInterface *display_intf_ = NULL;
   bool apply_mode_ = false;
@@ -126,6 +130,7 @@ class HWCColorMode {
                                                        0.0, 1.0, 0.0, 0.0, \
                                                        0.0, 0.0, 1.0, 0.0, \
                                                        0.0, 0.0, 0.0, 1.0 };
+  bool color_transform_suspended_ = false;
   std::map<ColorMode, DynamicRangeMap> preferred_mode_ = {};
   // HDR mode per kind of content; the default one is the Display P3 HDR mode. Empty: not present.
   std::string hdr_content_mode_[kHdrContentTypeMax] = {};

@@ -387,8 +387,27 @@ HWC2::Error HWCColorMode::SetColorModeFromClientApi(std::string mode_string) {
   return error;
 }
 
+DisplayError HWCColorMode::ApplyColorTransform(const double *matrix) {
+  static const double kIdentity[kColorTransformMatrixCount] = { 1.0, 0.0, 0.0, 0.0,
+                                                                0.0, 1.0, 0.0, 0.0,
+                                                                0.0, 0.0, 1.0, 0.0,
+                                                                0.0, 0.0, 0.0, 1.0 };
+  return display_intf_->SetColorTransform(kColorTransformMatrixCount,
+                                          color_transform_suspended_ ? kIdentity : matrix);
+}
+
+HWC2::Error HWCColorMode::SuspendColorTransform(bool suspend) {
+  if (color_transform_suspended_ == suspend) {
+    return HWC2::Error::None;
+  }
+
+  color_transform_suspended_ = suspend;
+  DLOGI("%s the color transform", suspend ? "Suspending" : "Restoring");
+  return RestoreColorTransform();
+}
+
 HWC2::Error HWCColorMode::RestoreColorTransform() {
-  DisplayError error = display_intf_->SetColorTransform(kColorTransformMatrixCount, color_matrix_);
+  DisplayError error = ApplyColorTransform(color_matrix_);
   if (error != kErrorNone) {
     DLOGE("Failed to set Color Transform");
     return HWC2::Error::BadParameter;
@@ -404,7 +423,7 @@ HWC2::Error HWCColorMode::SetColorTransform(const float *matrix,
   double color_matrix[kColorTransformMatrixCount] = {0};
   CopyColorTransformMatrix(matrix, color_matrix);
 
-  DisplayError error = display_intf_->SetColorTransform(kColorTransformMatrixCount, color_matrix);
+  DisplayError error = ApplyColorTransform(color_matrix);
   if (error != kErrorNone) {
     DLOGE("Failed to set Color Transform Matrix");
     status = HWC2::Error::Unsupported;
